@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+/runtime/
+/Hunter130S-Ubuntu24.04-amd64.tar.gz
+/assets/hunter_deploy/src/ec_controller/config/policy/hunter130s/motion.csv
