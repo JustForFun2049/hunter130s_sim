@@ -20,6 +20,8 @@ def configure_opengl() -> None:
     surface.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
     surface.setVersion(3, 3)
     surface.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
+    # MuJoCo uses OpenGL display lists. Keep them available on Windows.
+    surface.setOption(QSurfaceFormat.FormatOption.DeprecatedFunctions)
     surface.setDepthBufferSize(24)
     surface.setSamples(0)
     QSurfaceFormat.setDefaultFormat(surface)

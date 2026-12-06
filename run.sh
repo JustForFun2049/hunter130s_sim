@@ -4,6 +4,20 @@ set -euo pipefail
 app_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$app_dir"
 
+# A driver update leaves the previous NVIDIA module loaded until reboot.
+# Select Mesa for this process while the installed NVIDIA libraries mismatch.
+mesa_egl=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+if [[ -r /sys/module/nvidia/version && -r "$mesa_egl" ]] && command -v modinfo >/dev/null; then
+    loaded_nvidia_version=$(cat /sys/module/nvidia/version)
+    installed_nvidia_version=$(modinfo -F version nvidia 2>/dev/null || true)
+    if [[ -n "$installed_nvidia_version" && "$loaded_nvidia_version" != "$installed_nvidia_version" ]]; then
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export QT_XCB_GL_INTEGRATION=xcb_egl
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa_egl"
+        export __GLX_VENDOR_LIBRARY_NAME=mesa
+    fi
+fi
+
 runtime_dir="$app_dir/runtime/ubuntu24.04-amd64"
 if [[ -d "$runtime_dir/python" && -x /usr/bin/python3.12 && "$(uname -m)" == x86_64 ]]; then
     unset PYTHONHOME

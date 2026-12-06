@@ -159,6 +159,10 @@ class DancePlan:
             np.clip(self.index - self.start, 0, self.end - self.start) * POLICY_DT
         )
 
+    def reference(self, offsets: NDArray) -> tuple[NDArray, NDArray, NDArray]:
+        indices = np.minimum(self.index + offsets, len(self.position) - 1)
+        return self.position[indices], self.velocity[indices], self.rotation[indices]
+
 
 def transition(
     position: NDArray,
@@ -233,7 +237,7 @@ class MimicPolicy:
 
     def target(
         self,
-        plan: DancePlan,
+        reference: tuple[NDArray, NDArray, NDArray],
         height: float,
         position: NDArray,
         velocity: NDArray,
@@ -241,11 +245,9 @@ class MimicPolicy:
         linear: NDArray,
         angular: NDArray,
     ) -> NDArray:
-        indices = np.minimum(plan.index + self.offsets, len(plan.position) - 1)
-        joint_reference = np.concatenate(
-            (plan.position[indices], plan.velocity[indices]), axis=1
-        )
-        relative_rotation = rotation.T @ plan.rotation[indices]
+        joint_position, joint_velocity, base_rotation = reference
+        joint_reference = np.concatenate((joint_position, joint_velocity), axis=1)
+        relative_rotation = rotation.T @ base_rotation
         observation = np.concatenate(
             (
                 (height,),

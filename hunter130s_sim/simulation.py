@@ -7,7 +7,17 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .assets import DeployAssets, load_model
-from .policies import POLICY_DT, AmpPolicy, DancePlan, MimicPolicy, yaw_quaternion
+from .mocap import MocapTracking
+from .policies import (
+    POLICY_DT,
+    AmpPolicy,
+    DancePlan,
+    MimicPolicy,
+    rotation_matrix,
+    transition,
+    yaw_quaternion,
+)
+from .rebocap import PoseFrame
 
 PULL_STIFFNESS = 200.0  # N/m
 PULL_DAMPING = 12.0  # N·s/m
@@ -31,9 +41,9 @@ class Simulation:
         base = self.model.joint("floating_base_joint").id
         root_index = self.model.jnt_qposadr[base]
         self.root = self.data.qpos[root_index : root_index + 7]
-        joints = [self.model.joint(name).id for name in self.amp.names]
-        self.qpos = self.model.jnt_qposadr[joints]
-        self.qvel = self.model.jnt_dofadr[joints]
+        self.joints = np.array([self.model.joint(name).id for name in self.amp.names])
+        self.qpos = self.model.jnt_qposadr[self.joints]
+        self.qvel = self.model.jnt_dofadr[self.joints]
         self.actuators = [self.model.actuator(name).id for name in self.amp.names]
         self.rotation = self.data.xmat[self.pelvis].reshape(3, 3)
         self.angular_velocity = self.data.sensor("imu_ang_vel").data
@@ -42,6 +52,8 @@ class Simulation:
         self.command = np.zeros(3)
         self.recoveries = 0
         self.dance: DancePlan | None = None
+        self.mocap: MocapTracking | None = None
+        self.mocap_return: DancePlan | None = None
         self.pull: Pull | None = None
         self.pull_force = np.zeros(3)
         self.pull_strength = 0.0
@@ -69,16 +81,20 @@ class Simulation:
         self.root[3:] = orientation
         self.data.qpos[self.qpos] = self.amp.stand
         self.data.ctrl[self.actuators] = self.amp.stand
-        self.clear_dance()
+        self.clear_motion()
         mj.mj_forward(self.model, self.data)
 
-    def clear_dance(self) -> None:
+    def clear_motion(self) -> None:
         self.dance = None
+        self.mocap = None
+        self.mocap_return = None
         self.command.fill(0)
         self.amp.reset()
         self.set_gains(self.amp.kp, self.amp.kd)
 
     def play_dance(self, index: int) -> None:
+        self.mocap = None
+        self.mocap_return = None
         self.dance = self.mimic.plan(
             self.mimic.clips[index], self.data.qpos[self.qpos], self.rotation
         )
@@ -90,6 +106,37 @@ class Simulation:
                 self.data.qpos[self.qpos], self.rotation
             )
             self.dance = DancePlan(*paths, start=0, end=0)
+
+    def start_mocap(self, neutral: PoseFrame) -> None:
+        self.mocap = MocapTracking(
+            self.model,
+            self.joints,
+            self.data.qpos[self.qpos],
+            self.rotation,
+            neutral,
+            self.mimic.offsets,
+        )
+        self.dance = None
+        self.mocap_return = None
+        self.set_gains(self.mimic.kp, self.mimic.kd)
+
+    def stop_mocap(self) -> None:
+        tracking = self.mocap
+        if tracking is not None:
+            self.mocap = None
+            current_heading = rotation_matrix(yaw_quaternion(self.rotation))
+            standing_heading = rotation_matrix(yaw_quaternion(tracking.stand_rotation))
+            standing_rotation = (
+                current_heading @ standing_heading.T @ tracking.stand_rotation
+            )
+            paths = transition(
+                self.data.qpos[self.qpos],
+                self.rotation,
+                tracking.stand,
+                standing_rotation,
+                2.0,
+            )
+            self.mocap_return = DancePlan(*paths, start=0, end=0)
 
     def start_pull(self, body: int, point: NDArray) -> None:
         self.end_pull()
@@ -140,10 +187,27 @@ class Simulation:
         wrench[:3] = self.pull_force
         wrench[3:] = np.cross(point - self.data.xipos[body], self.pull_force)
 
-    def step(self, command: NDArray) -> None:
+    def step(
+        self,
+        command: NDArray,
+        frame: PoseFrame | None = None,
+        *,
+        now: float | None = None,
+    ) -> None:
+        if frame is None:
+            self.stop_mocap()
+        plan = self.dance or self.mocap_return
+        reference = None
+        if self.mocap is not None and frame is not None:
+            reference = self.mocap.reference(
+                frame, frame.received_at if now is None else now
+            )
+        elif plan is not None:
+            reference = plan.reference(self.mimic.offsets)
+            plan.index += 1
+
         position, velocity = self.data.qpos[self.qpos], self.data.qvel[self.qvel]
-        dance = self.dance
-        if dance is None:
+        if reference is None:
             self.command += np.clip(
                 command - self.command, (-0.06, -0.05, -0.09), (0.06, 0.05, 0.09)
             )
@@ -156,7 +220,7 @@ class Simulation:
             )
         else:
             target = self.mimic.target(
-                dance,
+                reference,
                 self.root[2],
                 position,
                 velocity,
@@ -164,7 +228,8 @@ class Simulation:
                 self.linear_velocity,
                 self.angular_velocity,
             )
-            dance.index += 1
+            if self.mocap is not None:
+                self.mocap.apply_arm_targets(self.data, self.mimic.kp, target)
 
         if np.isfinite(target).all():
             self.data.ctrl[self.actuators] = target
@@ -172,8 +237,8 @@ class Simulation:
             mj.mj_step(self.model, self.data, nstep=self.steps)
             mj.mj_forward(self.model, self.data)
             if self.root[2] >= 0.36 and self.rotation[2, 2] >= 0.43:
-                if dance is not None and dance.index >= len(dance.position):
-                    self.clear_dance()
+                if plan is not None and plan.index >= len(plan.position):
+                    self.clear_motion()
                 return
 
         xy = np.nan_to_num(self.root[:2].copy(), posinf=0.0, neginf=0.0)

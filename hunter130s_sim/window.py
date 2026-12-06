@@ -1,6 +1,6 @@
 """Hunter130S desktop presentation and operator controls."""
 
-from math import hypot
+from math import ceil, hypot
 from time import perf_counter
 
 import numpy as np
@@ -8,6 +8,7 @@ from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -19,11 +20,14 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
 
 from .policies import POLICY_DT
+from .rebocap import DEFAULT_PORT, RebocapReceiver
 from .simulation import Simulation
 from .theme import icon
 from .viewport import Viewport
@@ -80,6 +84,9 @@ class MainWindow(QMainWindow):
         self.last_recovery = self.sim.recoveries
         self.recovered_until = 0.0
         self.render_error = False
+        self.rebocap = RebocapReceiver()
+        self.rebocap_notice = ""
+        self.calibrate_at: float | None = None
 
         self.viewport = Viewport(simulation)
         self.viewport.follow_changed.connect(self.follow_changed)
@@ -205,8 +212,21 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(0, 0, 1, 0)
         layout.setSpacing(14)
-        layout.addWidget(self.build_movement())
-        layout.addWidget(self.build_dances())
+        self.mode_tabs = QTabBar(
+            objectName="controlModes", expanding=True, drawBase=False
+        )
+        self.mode_tabs.setAccessibleName("机器人控制模式")
+        self.mode_tabs.addTab("键盘与舞蹈")
+        self.mode_tabs.addTab("Rebocap 动捕")
+        layout.addWidget(self.mode_tabs)
+        self.movement_card = self.build_movement()
+        self.dance_card = self.build_dances()
+        self.mocap_card = self.build_mocap()
+        layout.addWidget(self.movement_card)
+        layout.addWidget(self.dance_card)
+        layout.addWidget(self.mocap_card)
+        self.mocap_card.hide()
+        self.mode_tabs.currentChanged.connect(self.change_control_mode)
         layout.addStretch()
 
         scroll = QScrollArea(widgetResizable=True)
@@ -326,6 +346,37 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.dance_button)
         return card
 
+    def build_mocap(self) -> QFrame:
+        card, layout = self.section("Rebocap 实时动捕", "target")
+        self.rebocap_status = QLabel(objectName="captureStatus", wordWrap=True)
+        self.rebocap_status.setAccessibleName("动捕接收状态")
+        layout.addWidget(self.rebocap_status)
+
+        port_line = QHBoxLayout()
+        port_line.addWidget(label("VMC 端口"))
+        port_line.addStretch()
+        self.rebocap_port = QSpinBox(minimum=1, maximum=65535, value=DEFAULT_PORT)
+        self.rebocap_port.setAccessibleName("VMC 接收端口")
+        port_line.addWidget(self.rebocap_port)
+        layout.addLayout(port_line)
+        self.rebocap_lan = QCheckBox("接收局域网数据")
+        self.rebocap_lan.setToolTip("Rebocap 与仿真运行在不同电脑时启用")
+        layout.addWidget(self.rebocap_lan)
+
+        self.rebocap_button = QPushButton(clicked=self.toggle_rebocap)
+        layout.addWidget(self.rebocap_button)
+        self.mocap_button = QPushButton(
+            objectName="captureAction", clicked=self.toggle_mocap
+        )
+        layout.addWidget(self.mocap_button)
+        hint = label(
+            "在 Rebocap 中完成动作校准并打开 VMC。点击校准后自然站立，双手放在身侧。",
+            "small",
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        return card
+
     def build_footer(self) -> QHBoxLayout:
         footer = QHBoxLayout()
         footer.setContentsMargins(2, 0, 2, 0)
@@ -342,11 +393,72 @@ class MainWindow(QMainWindow):
     def speed_changed(self, value: int) -> None:
         self.speed_text.setText(f"{value / 100:.2f} m/s")
 
+    @property
+    def mocap_selected(self) -> bool:
+        return self.mode_tabs.currentIndex() == 1
+
+    @property
+    def movement_enabled(self) -> bool:
+        return not (
+            self.mocap_selected
+            or self.paused
+            or self.sim.dance
+            or self.sim.mocap_return
+        )
+
+    def change_control_mode(self, index: int) -> None:
+        mocap = index == 1
+        self.clear_input()
+        self.calibrate_at = None
+        if mocap:
+            self.sim.stop_dance()
+        else:
+            self.sim.stop_mocap()
+            self.rebocap.close()
+            self.rebocap_notice = ""
+        self.movement_card.setVisible(not mocap)
+        self.dance_card.setVisible(not mocap)
+        self.mocap_card.setVisible(mocap)
+        self.update_status()
+
+    def toggle_rebocap(self) -> None:
+        self.calibrate_at = None
+        self.rebocap_notice = ""
+        self.rebocap_status.setToolTip("")
+        if self.rebocap.listening:
+            self.sim.stop_mocap()
+            self.rebocap.close()
+        else:
+            try:
+                self.rebocap.listen(
+                    self.rebocap_port.value(), lan=self.rebocap_lan.isChecked()
+                )
+            except OSError as error:
+                self.rebocap_notice = "无法绑定 UDP 端口，请更换端口"
+                self.rebocap_status.setToolTip(str(error))
+        self.update_status()
+
+    def toggle_mocap(self) -> None:
+        if self.sim.mocap is not None:
+            self.sim.stop_mocap()
+        elif self.calibrate_at is not None:
+            self.calibrate_at = None
+        elif self.sim.dance is None and self.sim.mocap_return is None:
+            now = perf_counter()
+            if self.rebocap.frame(now) is not None:
+                self.rebocap_notice = ""
+                self.calibrate_at = now + 3.0
+                self.viewport.cancel_drag()
+                self.set_paused(False)
+        self.update_status()
+
     def select_dance(self, index: int) -> None:
         self.selected_dance = index
         self.update_status()
 
     def toggle_dance(self) -> None:
+        if self.mocap_selected or self.sim.mocap_return is not None:
+            return
         if self.sim.dance is None:
             self.clear_input()
             self.sim.play_dance(self.selected_dance)
@@ -362,9 +474,11 @@ class MainWindow(QMainWindow):
         self.paused = paused
         self.accumulated = 0.0
         self.clear_input()
-        self.viewport.pull_enabled = not paused
         if paused:
+            self.calibrate_at = None
             self.viewport.cancel_drag()
+            if self.sim.mocap is not None:
+                self.sim.mocap.clear_buffer()
         self.pause_button.setText("继续" if paused else "暂停")
         self.pause_button.setIcon(self.resume_icon if paused else self.pause_icon)
         self.live_status.setText("●  已暂停" if paused else "●  实时运行")
@@ -374,6 +488,8 @@ class MainWindow(QMainWindow):
     def reset_scene(self) -> None:
         self.viewport.cancel_drag()
         self.sim.reset()
+        self.rebocap_notice = ""
+        self.calibrate_at = None
         self.recovered_until = 0.0
         self.set_paused(False)
         self.viewport.set_following(True)
@@ -421,6 +537,8 @@ class MainWindow(QMainWindow):
             self.set_style_property(button, "active", direction in active)
 
     def requested_velocity(self) -> np.ndarray:
+        if not self.movement_enabled:
+            return np.zeros(3)
         keys = self.active_keys()
         x = int(Key.Key_W in keys) - int(Key.Key_S in keys)
         y = int(Key.Key_A in keys) - int(Key.Key_D in keys)
@@ -451,14 +569,20 @@ class MainWindow(QMainWindow):
                 self.pressed_keys.discard(key)
                 self.highlight_keys()
             return False
-        if key in MOVEMENT_KEYS and not (key in ARROW_KEYS and watched is self.speed):
+        if (
+            not self.mocap_selected
+            and key in MOVEMENT_KEYS
+            and not (key in ARROW_KEYS and watched in (self.speed, self.mode_tabs))
+        ):
             if not event.isAutoRepeat():
-                if down and not (self.paused or self.sim.dance):
+                if down and self.movement_enabled:
                     self.pressed_keys.add(key)
                 elif not down:
                     self.pressed_keys.discard(key)
                 self.highlight_keys()
             return True
+        if isinstance(watched, QCheckBox) and key == Key.Key_Space:
+            return False
         shortcuts = {
             Key.Key_R: self.reset_scene,
             Key.Key_F11: self.toggle_fullscreen,
@@ -476,6 +600,10 @@ class MainWindow(QMainWindow):
     def escape(self) -> None:
         if self.viewport.dragging_robot:
             self.viewport.cancel_drag()
+        elif self.calibrate_at is not None:
+            self.calibrate_at = None
+        elif self.sim.mocap is not None:
+            self.sim.stop_mocap()
         elif self.sim.dance is not None:
             self.sim.stop_dance()
         elif self.isFullScreen():
@@ -495,15 +623,39 @@ class MainWindow(QMainWindow):
         now = perf_counter()
         elapsed = min(now - self.last_tick, 0.10)
         self.last_tick = now
+        try:
+            frame = self.rebocap.poll(now)
+        except OSError as error:
+            frame = None
+            self.rebocap.close()
+            self.rebocap_notice = "VMC 接收异常，请重新开始接收"
+            self.rebocap_status.setToolTip(str(error))
+        if frame is None and self.sim.mocap is not None:
+            self.sim.stop_mocap()
+            if self.rebocap.listening:
+                self.rebocap_notice = "动捕信号中断"
+        if self.calibrate_at is not None:
+            if frame is None:
+                self.calibrate_at = None
+                if self.rebocap.listening:
+                    self.rebocap_notice = "信号中断，校准已取消"
+            elif now >= self.calibrate_at:
+                self.calibrate_at = None
+                self.sim.start_mocap(frame)
+                self.set_paused(False)
         if not self.paused:
+            if self.sim.mocap is not None and frame is not None:
+                self.sim.mocap.capture(frame)
             self.accumulated += elapsed
             command = self.requested_velocity()
             while self.accumulated >= POLICY_DT:
-                self.sim.step(command)
                 self.accumulated -= POLICY_DT
+                self.sim.step(command, frame, now=now - self.accumulated)
             if self.sim.recoveries != self.last_recovery:
                 self.last_recovery = self.sim.recoveries
                 self.recovered_until = now + 2.5
+                if self.calibrate_at is not None:
+                    self.calibrate_at = now + 3.0
                 self.viewport.cancel_drag()
                 self.clear_input()
         self.viewport.follow_robot(elapsed)
@@ -511,7 +663,9 @@ class MainWindow(QMainWindow):
         self.update_status()
 
     def update_status(self) -> None:
+        self.viewport.pull_enabled = not self.paused and self.calibrate_at is None
         dance = self.sim.dance
+        tracking = self.sim.mocap
         dragging = self.viewport.dragging_robot
         phase = dance.phase if dance else "idle"
         if dragging:
@@ -526,19 +680,29 @@ class MainWindow(QMainWindow):
                 "playing": "正在跳舞",
                 "returning": "返回站姿",
             }[phase]
+        elif tracking:
+            state = "动捕缓冲中" if tracking.buffering else "正在跟随 Rebocap"
+        elif self.sim.mocap_return is not None:
+            state = "返回站姿"
+        elif self.mocap_selected:
+            state = "动捕待命"
         else:
             state = "AMP 行走" if self.active_keys() else "站立待命"
         self.scene_mode.setText(f"·  {state}")
         self.set_style_property(
-            self.scene_mode, "active", bool(dance or dragging or self.active_keys())
+            self.scene_mode,
+            "active",
+            bool(dance or dragging or tracking or self.active_keys()),
         )
 
         for button in self.keycaps.values():
-            button.setEnabled(not (self.paused or dance))
+            button.setEnabled(self.movement_enabled)
         for button in self.dance_choices.buttons():
             button.setEnabled(dance is None)
         dancing = dance is not None
-        self.dance_button.setEnabled(phase != "returning")
+        self.dance_button.setEnabled(
+            phase != "returning" and self.sim.mocap_return is None
+        )
         if self.dance_button.property("dancing") != dancing:
             self.dance_button.setProperty("dancing", dancing)
             self.dance_button.setText("结束舞蹈" if dancing else "播放舞蹈")
@@ -560,6 +724,46 @@ class MainWindow(QMainWindow):
         self.position_text.setText(
             f"X {self.sim.root[0]:+6.2f} m    Y {self.sim.root[1]:+6.2f} m"
         )
+        if self.mocap_selected:
+            self.update_mocap_status()
+
+    def update_mocap_status(self) -> None:
+        tracking = self.sim.mocap
+        listening = self.rebocap.listening
+        now = perf_counter()
+        ready = self.rebocap.frame(now) is not None
+        action = "校准并开始跟随"
+        if tracking:
+            if self.paused:
+                status = "跟随已暂停"
+            elif tracking.buffering:
+                status = "正在缓冲动捕数据"
+            else:
+                status = f"正在跟随 · 延迟约 {tracking.delay:.1f} 秒"
+            action = "停止跟随"
+        elif self.calibrate_at is not None:
+            count = max(1, ceil(self.calibrate_at - now))
+            status = f"{count} 秒后校准 · 请保持自然站姿"
+            action = "取消校准"
+        elif ready:
+            status = "已收到骨骼数据"
+        elif self.rebocap_notice:
+            status = self.rebocap_notice
+        elif listening and self.rebocap.bones:
+            status = "已收到 VMC · 等待完整骨骼"
+        else:
+            status = "等待 Rebocap 数据" if listening else "接收已关闭"
+        self.rebocap_status.setText(status)
+        self.set_style_property(self.rebocap_status, "active", ready)
+        self.rebocap_button.setText("停止接收" if listening else "开始接收")
+        self.rebocap_port.setEnabled(not listening)
+        self.rebocap_lan.setEnabled(not listening)
+        self.mocap_button.setText(action)
+        self.mocap_button.setEnabled(
+            tracking is not None
+            or self.calibrate_at is not None
+            or (ready and self.sim.dance is None and self.sim.mocap_return is None)
+        )
 
     def check_renderer(self) -> None:
         if self.isVisible() and not self.viewport.isValid():
@@ -574,6 +778,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self.timer.stop()
+        self.rebocap.close()
         QApplication.instance().removeEventFilter(self)
         self.viewport.release_gl()
         super().closeEvent(event)
